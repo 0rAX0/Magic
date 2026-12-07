@@ -5,6 +5,8 @@ It **“magically”** detect all your games in a given folder(s) and add them a
 
 ## How It Works
 
+A game folder is skipped when a game you added by hand, or one from another library, already has its install folder or executable inside it. Only new or forgotten games are added.
+
 The plugin handles game detection itself using a scoring-based system to determine the most likely `.exe` file for each game.
 
 For each game folder, it:

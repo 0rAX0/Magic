@@ -66,7 +66,8 @@ namespace Magic
                     detectedGames.Select(game => game.StableId),
                     StringComparer.OrdinalIgnoreCase);
 
-                var metadata = detectedGames
+                var newOrOwnGames = ExcludeGamesAlreadyInLibrary(detectedGames);
+                var metadata = newOrOwnGames
                     .Select(CreateInstalledMetadata)
                     .ToList();
 
@@ -109,6 +110,71 @@ namespace Magic
                 logger.Error(exception, "Magic library scan failed.");
                 return Enumerable.Empty<GameMetadata>();
             }
+        }
+
+        // Leaves out folders that a game added by hand or by another library already points into.
+        private List<DetectedGame> ExcludeGamesAlreadyInLibrary(IEnumerable<DetectedGame> detectedGames)
+        {
+            var otherGamePaths = PlayniteApi.Database.Games
+                .Where(game => game.PluginId != Id)
+                .SelectMany(GetGamePaths)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var remainingGames = new List<DetectedGame>();
+            foreach (var detectedGame in detectedGames)
+            {
+                // The stable ID is the game's top folder directly under a configured root.
+                if (otherGamePaths.Any(path => PathUtilities.IsSameOrUnder(path, detectedGame.StableId)))
+                {
+                    logger.Info($"Magic skipped game that is already in the library: {detectedGame.GameDirectory}");
+                    continue;
+                }
+
+                remainingGames.Add(detectedGame);
+            }
+
+            return remainingGames;
+        }
+
+        // The install folder and executable paths of a library entry, as absolute paths.
+        private IEnumerable<string> GetGamePaths(Game game)
+        {
+            var installDirectory = ExpandPath(game, game.InstallDirectory);
+            if (PathUtilities.IsAbsolute(installDirectory))
+            {
+                yield return installDirectory;
+            }
+
+            foreach (var action in game.GameActions ?? Enumerable.Empty<GameAction>())
+            {
+                if (action.Type != GameActionType.File)
+                {
+                    continue;
+                }
+
+                var actionPath = ExpandPath(game, action.Path);
+                if (PathUtilities.IsAbsolute(actionPath))
+                {
+                    yield return actionPath;
+                    continue;
+                }
+
+                // A bare file name is relative to the action's working folder.
+                var workingDirectory = ExpandPath(game, action.WorkingDir);
+                if (!string.IsNullOrWhiteSpace(actionPath) && PathUtilities.IsAbsolute(workingDirectory))
+                {
+                    yield return workingDirectory;
+                }
+            }
+        }
+
+        // Resolves Playnite variables such as {InstallDir} and removes surrounding quotes.
+        private string ExpandPath(Game game, string path)
+        {
+            return string.IsNullOrWhiteSpace(path)
+                ? string.Empty
+                : PlayniteApi.ExpandGameVariables(game, path).Trim().Trim('"');
         }
 
         private GameMetadata CreateInstalledMetadata(DetectedGame detectedGame)
