@@ -13,6 +13,7 @@ namespace Magic
     public class MagicPlugin : LibraryPlugin
     {
         private const string PluginName = "Magic";
+        private const string HiddenGamesFileName = "hidden-games.txt";
         private static readonly ILogger logger = LogManager.GetLogger();
         private readonly MagicSettings settings;
 
@@ -69,20 +70,37 @@ namespace Magic
                     .Select(CreateInstalledMetadata)
                     .ToList();
 
+                var existingGames = PlayniteApi.Database.Games
+                    .Where(game => game.PluginId == Id && !string.IsNullOrWhiteSpace(game.GameId))
+                    .ToList();
+                var hiddenByMagic = LoadHiddenGameIds();
+
+                UpdateFoundGames(existingGames, detectedGames, hiddenByMagic);
+
+                // A canceled scan has not seen every folder, so it cannot tell what is missing.
+                if (args.CancelToken.IsCancellationRequested)
+                {
+                    SaveHiddenGameIds(hiddenByMagic);
+                    logger.Info($"Magic library scan canceled. Detected games: {detectedGames.Count}, nothing marked missing.");
+                    return metadata;
+                }
+
                 var markedMissingCount = 0;
 
-                foreach (var existingGame in PlayniteApi.Database.Games
-                             .Where(game => game.PluginId == Id && !string.IsNullOrWhiteSpace(game.GameId)))
+                foreach (var existingGame in existingGames)
                 {
                     if (!detectedIds.Contains(existingGame.GameId) &&
-                        IsUnderAnyRoot(existingGame.InstallDirectory, scanResult.AvailableRoots))
+                        IsUnderAnyRoot(existingGame.InstallDirectory, scanResult.AvailableRoots) &&
+                        !IsUnderAnyRoot(existingGame.InstallDirectory, scanResult.UncheckedDirectories))
                     {
                         metadata.Add(CreateMissingMetadata(existingGame));
                         markedMissingCount++;
+                        HideMissingGame(existingGame, hiddenByMagic);
                         logger.Info($"Magic marked game as uninstalled because it was not found during scan: {existingGame.Name} ({existingGame.InstallDirectory})");
                     }
                 }
 
+                SaveHiddenGameIds(hiddenByMagic);
                 logger.Info($"Magic library scan completed. Available roots: {scanResult.AvailableRoots.Count}, detected games: {detectedGames.Count}, marked missing: {markedMissingCount}.");
                 return metadata;
             }
@@ -103,7 +121,6 @@ namespace Magic
                 GameId = detectedGame.StableId,
                 InstallDirectory = detectedGame.GameDirectory,
                 IsInstalled = true,
-                Hidden = false,
                 Source = new MetadataNameProperty(PluginName),
                 Icon = new MetadataFile(detectedGame.ExecutablePath),
                 GameActions = new List<GameAction>
@@ -121,33 +138,90 @@ namespace Magic
             };
         }
 
-        private static bool IsUnderAnyRoot(string path, IReadOnlyCollection<string> availableRoots)
+        // Playnite ignores play actions and visibility for games it already has, so both are updated here.
+        private void UpdateFoundGames(
+            IEnumerable<Game> existingGames,
+            IEnumerable<DetectedGame> detectedGames,
+            ISet<string> hiddenByMagic)
         {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                return false;
-            }
+            var detectedById = detectedGames.ToDictionary(game => game.StableId, StringComparer.OrdinalIgnoreCase);
 
-            string normalizedPath;
-            try
+            foreach (var existingGame in existingGames)
             {
-                normalizedPath = NormalizePath(path);
-            }
-            catch
-            {
-                return false;
-            }
+                if (!detectedById.TryGetValue(existingGame.GameId, out var detectedGame))
+                {
+                    continue;
+                }
 
-            return availableRoots.Any(root =>
-                string.Equals(normalizedPath, root, StringComparison.OrdinalIgnoreCase) ||
-                normalizedPath.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                normalizedPath.StartsWith(root + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+                var changed = RepairPlayActions(existingGame, detectedGame);
+
+                // Only games that Magic hid are shown again; games hidden by the user stay hidden.
+                if (hiddenByMagic.Remove(existingGame.GameId) && existingGame.Hidden)
+                {
+                    existingGame.Hidden = false;
+                    changed = true;
+                }
+
+                if (changed)
+                {
+                    PlayniteApi.Database.Games.Update(existingGame);
+                }
+            }
         }
 
-        private static string NormalizePath(string path)
+        // Replaces a play action only when its file inside the game folder no longer exists.
+        private static bool RepairPlayActions(Game existingGame, DetectedGame detectedGame)
         {
-            return Path.GetFullPath(path)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var changed = false;
+            var brokenActions = (existingGame.GameActions ?? Enumerable.Empty<GameAction>())
+                .Where(action =>
+                    action.IsPlayAction &&
+                    action.Type == GameActionType.File &&
+                    PathUtilities.IsAbsolute(action.Path) &&
+                    PathUtilities.IsSameOrUnder(action.Path, existingGame.GameId) &&
+                    !File.Exists(action.Path));
+
+            foreach (var action in brokenActions)
+            {
+                logger.Info($"Magic replaced missing executable '{action.Path}' with '{detectedGame.ExecutablePath}'.");
+                action.Path = detectedGame.ExecutablePath;
+                action.WorkingDir = Path.GetDirectoryName(detectedGame.ExecutablePath) ?? detectedGame.GameDirectory;
+                action.TrackingPath = detectedGame.GameDirectory;
+                changed = true;
+            }
+
+            return changed;
+        }
+
+        // Each missing game is hidden once, so a user who shows it again is not overruled.
+        private void HideMissingGame(Game existingGame, ISet<string> hiddenByMagic)
+        {
+            if (existingGame.Hidden || !hiddenByMagic.Add(existingGame.GameId))
+            {
+                return;
+            }
+
+            existingGame.Hidden = true;
+            PlayniteApi.Database.Games.Update(existingGame);
+        }
+
+        private HashSet<string> LoadHiddenGameIds()
+        {
+            var path = Path.Combine(GetPluginUserDataPath(), HiddenGamesFileName);
+            var ids = File.Exists(path) ? File.ReadAllLines(path) : new string[0];
+            return new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private void SaveHiddenGameIds(IEnumerable<string> ids)
+        {
+            var directory = GetPluginUserDataPath();
+            Directory.CreateDirectory(directory);
+            File.WriteAllLines(Path.Combine(directory, HiddenGamesFileName), ids);
+        }
+
+        private static bool IsUnderAnyRoot(string path, IEnumerable<string> roots)
+        {
+            return roots.Any(root => PathUtilities.IsSameOrUnder(path, root));
         }
 
         private GameMetadata CreateMissingMetadata(Game existingGame)
@@ -157,7 +231,6 @@ namespace Magic
                 Name = existingGame.Name,
                 GameId = existingGame.GameId,
                 IsInstalled = false,
-                Hidden = true,
                 Source = new MetadataNameProperty(PluginName),
                 GameActions = new List<GameAction>()
             };

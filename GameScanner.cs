@@ -15,23 +15,36 @@ namespace Magic
         private const int MinimumAcceptedScore = 30;
 
         private static readonly ILogger logger = LogManager.GetLogger();
-        private static readonly Regex[] BadExecutablePatterns =
+        // Installers, uninstallers, redistributables and crash tools: never used as the play action.
+        private static readonly Regex[] BlockedExecutablePatterns =
         {
-            new Regex(@"(?:^|[^a-z0-9])uninstall(?:er)?(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"(?:^|[^a-z0-9])setup(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"(?:^|[^a-z0-9])launcher(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"(?:^|[^a-z0-9])updater(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"^unitycrashhandler32$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"^unitycrashhandler64$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"unitycrashhandler(?:32|64)?", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"uninstall", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"^unins\d{3}$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"setup(?:[^a-z]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"redist", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"prereq", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"^(?:oalinst|dotnetfx|ndp\d|xnafx|physx)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"unitycrashhandler", RegexOptions.IgnoreCase | RegexOptions.Compiled),
             new Regex(@"(?:^|[^a-z0-9])(crash|report)(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
             new Regex(@"crash(?:report|reporter|handler|send|pad)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
             new Regex(@"report(?:crash|error|tool|client)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"dxsetup", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"redistributable", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"(?:^|[^a-z0-9])vc[_-]?redist(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"(?:^|[^a-z0-9])vcredist(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"(?:^|[^a-z0-9])redist(?:[^a-z0-9]|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        };
+
+        // Used only when a game has nothing else, because some games start through them.
+        private static readonly Regex[] LastResortExecutablePatterns =
+        {
+            new Regex(@"launcher", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+            new Regex(@"updater", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        };
+
+        private static readonly string[] BlockedDirectoryNames =
+        {
+            "commonredist",
+            "redist",
+            "redistributables",
+            "installer",
+            "prerequisites",
+            "prereqs"
         };
 
         private static readonly string[] PreferredPathKeywords =
@@ -75,7 +88,8 @@ namespace Magic
             new Regex(@"\s*[\(\[\-_\s]*(goty(?:\s+edition)?)[\)\]]*\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
             new Regex(@"\s*[\(\[\-_\s]*(deluxe\s+edition)[\)\]]*\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
             new Regex(@"\s*[\(\[\-_\s]*(ultimate\s+edition)[\)\]]*\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-            new Regex(@"\s*[\(\[\-_\s]*(steam|pc)[\)\]]*\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled)
+            // Store tags only when bracketed or set off by " - ", so names like "Full Steam" stay whole.
+            new Regex(@"(?:\s*[\(\[]\s*(?:steam|pc)\s*[\)\]]|\s+-\s+(?:steam|pc))\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled)
         };
 
         public static GameScanResult ScanGames(IEnumerable<string> gamesFolders, CancellationToken cancelToken)
@@ -97,7 +111,6 @@ namespace Magic
                     continue;
                 }
 
-                result.AvailableRoots.Add(gamesFolder);
                 logger.Info($"Magic scanning root: {gamesFolder}");
 
                 IEnumerable<string> gameDirectories;
@@ -113,6 +126,9 @@ namespace Magic
                     continue;
                 }
 
+                // Added only after listing succeeds, so an unreadable root does not look empty.
+                result.AvailableRoots.Add(gamesFolder);
+
                 foreach (var gameDirectory in gameDirectories)
                 {
                     if (cancelToken.IsCancellationRequested)
@@ -123,20 +139,23 @@ namespace Magic
 
                     logger.Info($"Magic checking game folder: {gameDirectory}");
 
-                    var stableDirectory = NormalizePath(gameDirectory);
-                    var logicalGameDirectory = ResolveLogicalGameDirectory(stableDirectory);
-                    if (!string.Equals(logicalGameDirectory, stableDirectory, StringComparison.OrdinalIgnoreCase))
-                    {
-                        logger.Info($"Magic resolved wrapper folder '{stableDirectory}' to logical game folder '{logicalGameDirectory}'.");
-                    }
-
-                    var gameNameCandidates = ResolveGameNameCandidates(stableDirectory, logicalGameDirectory);
-                    var folderName = gameNameCandidates[0];
-                    var cleanedGameName = CleanGameName(folderName);
-
+                    string stableDirectory;
+                    string logicalGameDirectory;
+                    string cleanedGameName;
                     ExecutableMatch executableMatch;
                     try
                     {
+                        stableDirectory = PathUtilities.Normalize(gameDirectory);
+                        logicalGameDirectory = ResolveLogicalGameDirectory(stableDirectory);
+                        if (!string.Equals(logicalGameDirectory, stableDirectory, StringComparison.OrdinalIgnoreCase))
+                        {
+                            logger.Info($"Magic resolved wrapper folder '{stableDirectory}' to logical game folder '{logicalGameDirectory}'.");
+                        }
+
+                        var gameNameCandidates = ResolveGameNameCandidates(stableDirectory, logicalGameDirectory);
+                        var folderName = gameNameCandidates[0];
+                        cleanedGameName = CleanGameName(folderName);
+
                         executableMatch = FindBestExecutable(
                             logicalGameDirectory,
                             folderName,
@@ -146,6 +165,7 @@ namespace Magic
                     catch (Exception exception)
                     {
                         logger.Error(exception, $"Magic failed to inspect game folder {gameDirectory}");
+                        result.UncheckedDirectories.Add(gameDirectory);
                         continue;
                     }
 
@@ -182,7 +202,7 @@ namespace Magic
             string cleanedGameName,
             IEnumerable<string> alternateFolderNames)
         {
-            var candidates = CollectExecutableCandidates(gameDirectory);
+            var candidates = CollectExecutableCandidates(gameDirectory, folderName);
             if (candidates.Count == 0)
             {
                 return null;
@@ -198,7 +218,7 @@ namespace Magic
 
             if (preferredCandidates.Count > 0 && preferredCandidates.Count != candidates.Count)
             {
-                logger.Info($"Magic excluded {candidates.Count - preferredCandidates.Count} obvious utility executable candidate(s) from primary scoring in folder: {gameDirectory}");
+                logger.Info($"Magic excluded {candidates.Count - preferredCandidates.Count} launcher or updater candidate(s) in folder: {gameDirectory}");
             }
 
             var scoredCandidates = scoringCandidates
@@ -214,21 +234,19 @@ namespace Magic
             }
 
             var bestCandidate = scoredCandidates[0];
-            var fallbackCandidate = candidates
-                .OrderByDescending(candidate => candidate.FileSizeBytes)
-                .ThenBy(candidate => candidate.FilePath, StringComparer.OrdinalIgnoreCase)
-                .First();
-            var fallbackScoredCandidate = scoredCandidates.FirstOrDefault(candidate =>
-                string.Equals(candidate.Candidate.FilePath, fallbackCandidate.FilePath, StringComparison.OrdinalIgnoreCase))
-                ?? ScoreCandidate(fallbackCandidate, folderName, cleanedGameName, alternateFolderNames);
 
             if (bestCandidate.Score < MinimumAcceptedScore)
             {
-                logger.Info($"Magic fell back to the largest executable because the best score was below {MinimumAcceptedScore}: {fallbackCandidate.FilePath}");
+                var fallbackCandidate = scoredCandidates
+                    .OrderByDescending(candidate => candidate.Candidate.FileSizeBytes)
+                    .ThenBy(candidate => candidate.Candidate.FilePath, StringComparer.OrdinalIgnoreCase)
+                    .First();
+
+                logger.Info($"Magic fell back to the largest executable because the best score was below {MinimumAcceptedScore}: {fallbackCandidate.Candidate.FilePath}");
                 return new ExecutableMatch(
-                    fallbackCandidate.FilePath,
+                    fallbackCandidate.Candidate.FilePath,
                     $"largest executable fallback because best score {bestCandidate.Score} was below {MinimumAcceptedScore}",
-                    fallbackScoredCandidate.Score);
+                    fallbackCandidate.Score);
             }
 
             return new ExecutableMatch(
@@ -237,7 +255,7 @@ namespace Magic
                 bestCandidate.Score);
         }
 
-        private static List<ExecutableCandidate> CollectExecutableCandidates(string gameDirectory)
+        private static List<ExecutableCandidate> CollectExecutableCandidates(string gameDirectory, string folderName)
         {
             var executablePaths = Directory.EnumerateFiles(gameDirectory, "*.exe", SearchOption.AllDirectories)
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
@@ -263,15 +281,26 @@ namespace Magic
                     continue;
                 }
 
-                var normalizedPath = NormalizePath(executablePath);
+                var normalizedPath = PathUtilities.Normalize(executablePath);
                 var executableName = Path.GetFileNameWithoutExtension(executablePath) ?? string.Empty;
+                var normalizedName = NormalizeName(executableName);
+
+                // An executable named exactly like its game is the game, even if that name is "Crash".
+                var matchesFolderName = string.Equals(normalizedName, NormalizeName(folderName), StringComparison.OrdinalIgnoreCase);
+
+                if (IsInBlockedDirectory(gameDirectory, normalizedPath) ||
+                    (!matchesFolderName && MatchesAny(BlockedExecutablePatterns, executableName)))
+                {
+                    logger.Info($"Magic ignored installer or utility executable: {normalizedPath}");
+                    continue;
+                }
 
                 candidates.Add(new ExecutableCandidate(
                     normalizedPath,
                     executableName,
-                    NormalizeName(executableName),
+                    normalizedName,
                     fileInfo.Length,
-                    HasBadKeyword(executableName)));
+                    !matchesFolderName && MatchesAny(LastResortExecutablePatterns, executableName)));
             }
 
             return candidates;
@@ -367,14 +396,21 @@ namespace Magic
             return new ScoredExecutableCandidate(candidate, score, string.Join(", ", reasons));
         }
 
-        private static bool HasBadKeyword(string executableName)
+        private static bool MatchesAny(Regex[] patterns, string executableName)
         {
-            if (string.IsNullOrWhiteSpace(executableName))
-            {
-                return false;
-            }
+            return patterns.Any(pattern => pattern.IsMatch(executableName));
+        }
 
-            return BadExecutablePatterns.Any(pattern => pattern.IsMatch(executableName));
+        // Only folders inside the game are checked, never the path leading to it.
+        private static bool IsInBlockedDirectory(string gameDirectory, string executablePath)
+        {
+            var relativeDirectory = (Path.GetDirectoryName(executablePath) ?? string.Empty)
+                .Substring(gameDirectory.Length);
+
+            return relativeDirectory
+                .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(NormalizeName)
+                .Any(name => BlockedDirectoryNames.Contains(name));
         }
 
         private static string CleanGameName(string folderName)
@@ -422,15 +458,9 @@ namespace Magic
                 .ToArray());
         }
 
-        private static string NormalizePath(string path)
-        {
-            return Path.GetFullPath(path)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        }
-
         private static string ResolveLogicalGameDirectory(string initialGameDirectory)
         {
-            var currentDirectory = NormalizePath(initialGameDirectory);
+            var currentDirectory = PathUtilities.Normalize(initialGameDirectory);
 
             while (true)
             {
@@ -448,7 +478,7 @@ namespace Magic
                     return currentDirectory;
                 }
 
-                var onlyChildDirectory = NormalizePath(childDirectories[0]);
+                var onlyChildDirectory = PathUtilities.Normalize(childDirectories[0]);
                 var onlyChildName = Path.GetFileName(onlyChildDirectory) ?? string.Empty;
                 if (IsTechnicalDirectoryName(onlyChildName))
                 {
@@ -462,8 +492,8 @@ namespace Magic
         private static List<string> ResolveGameNameCandidates(string stableDirectory, string logicalGameDirectory)
         {
             var candidateNames = new List<string>();
-            var currentDirectory = NormalizePath(logicalGameDirectory);
-            var normalizedStableDirectory = NormalizePath(stableDirectory);
+            var currentDirectory = PathUtilities.Normalize(logicalGameDirectory);
+            var normalizedStableDirectory = PathUtilities.Normalize(stableDirectory);
 
             while (true)
             {
@@ -484,7 +514,7 @@ namespace Magic
                     break;
                 }
 
-                currentDirectory = NormalizePath(parentDirectory);
+                currentDirectory = PathUtilities.Normalize(parentDirectory);
             }
 
             if (candidateNames.Count > 0)
@@ -541,7 +571,7 @@ namespace Magic
         {
             return (gamesFolders ?? Enumerable.Empty<string>())
                 .Where(path => !string.IsNullOrWhiteSpace(path))
-                .Select(NormalizePath)
+                .Select(PathUtilities.Normalize)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -570,6 +600,9 @@ namespace Magic
     public sealed class GameScanResult
     {
         public List<string> AvailableRoots { get; } = new List<string>();
+
+        // Game folders that could not be read. Their games must not be treated as removed.
+        public List<string> UncheckedDirectories { get; } = new List<string>();
 
         public List<DetectedGame> DetectedGames { get; } = new List<DetectedGame>();
     }

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using Playnite.SDK;
@@ -48,10 +47,9 @@ namespace Magic
 
         public List<string> GetGamesFolders()
         {
-            return (GamesFoldersText ?? string.Empty)
-                .Split(new[] { "\r\n", "\n", ";" }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(NormalizePath)
-                .Where(path => !string.IsNullOrWhiteSpace(path))
+            return GetEnteredFolders()
+                .Where(IsUsableFolder)
+                .Select(PathUtilities.Normalize)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
@@ -80,31 +78,37 @@ namespace Magic
         {
             errors = new List<string>();
 
-            foreach (var path in GetGamesFolders())
+            foreach (var path in GetEnteredFolders().Where(path => !IsUsableFolder(path)))
             {
-                if (!Path.IsPathRooted(path))
-                {
-                    errors.Add($"Games folder must be an absolute path: {path}");
-                }
+                errors.Add($"Games folder must be a valid absolute path: {path}");
             }
 
             return errors.Count == 0;
         }
 
-        private static string NormalizePath(string path)
+        private IEnumerable<string> GetEnteredFolders()
         {
-            if (string.IsNullOrWhiteSpace(path))
+            return (GamesFoldersText ?? string.Empty)
+                .Split(new[] { "\r\n", "\n", ";" }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(path => path.Trim())
+                .Where(path => path.Length > 0);
+        }
+
+        private static bool IsUsableFolder(string path)
+        {
+            if (!PathUtilities.IsAbsolute(path))
             {
-                return string.Empty;
+                return false;
             }
 
             try
             {
-                return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                PathUtilities.Normalize(path);
+                return true;
             }
-            catch
+            catch (Exception)
             {
-                return path.Trim();
+                return false;
             }
         }
 

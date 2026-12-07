@@ -10,12 +10,12 @@ The plugin handles game detection itself using a scoring-based system to determi
 For each game folder, it:
 
 1. Scans all `.exe` files recursively.
-2. Marks obvious utility or non-game executables.
-3. Uses only non-bad candidates for primary scoring when possible.
+2. Ignores installers, uninstallers, redistributables and crash tools completely.
+3. Uses launchers and updaters only when there is nothing else.
 4. Sorts candidates by highest score.
 5. Uses file size as a tiebreaker when scores are equal.
 6. Selects the best candidate if its score is at least `30`.
-7. Falls back to the largest `.exe` in the folder if the best score is below `30`.
+7. Falls back to the largest remaining candidate if the best score is below `30`.
 
 ## Scoring System
 
@@ -35,4 +35,4 @@ Each `.exe` receives points based on how likely it is to be the main game execut
 
 ### Penalties
 
-- Obvious utility, crash, setup, launcher, or updater executables: `-200`
+- Launcher or updater executables, when nothing else exists: `-200`
